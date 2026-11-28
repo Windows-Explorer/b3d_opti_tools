@@ -18,7 +18,7 @@ import numpy as np
 
 class Node:
     __slots__ = ("name", "parent", "rest_pos", "rest_scale", "rest_quat",
-                 "keys", "keys_flags", "keys_span")
+                 "keys", "keys_flags", "keys_span", "hdr")
 
     def __init__(self):
         self.keys = None          # list[(frame:int, pos:np(3), scale:np(3), quat_wxyz:np(4))] or None
@@ -54,6 +54,7 @@ def parse(path):
                 nd.rest_pos = np.array(v[0:3])
                 nd.rest_scale = np.array(v[3:6])
                 nd.rest_quat = np.array(v[6:10])
+                nd.hdr = s + 1
                 idx = len(r["nodes"])
                 r["nodes"].append(nd)
                 walk(s + 1 + 40, b1, idx)

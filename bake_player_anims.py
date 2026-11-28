@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-bake_player_anims.py -- export character.b3d clips to a Lua table for the
+bake_player_anims.py -- export advanced_player.b3d clips to a Lua table for the
 client-side animation system (games/Proprietary_game/mods/player/player_anim).
 
 The engine can only play one skeletal clip at a time, so player_anim samples and
@@ -13,33 +13,37 @@ Keyframes are decimated (Ramer-Douglas-Peucker, exact kept values) since the
 model bakes a key on every frame. Rotations are stored as xyzw quaternions.
 
     python b3d_opti_tools/bake_player_anims.py
-    python b3d_opti_tools/bake_player_anims.py --pos-tol 0.02 --rot-tol 0.5
+    python b3d_opti_tools/bake_player_anims.py --pos-tol 0.02 --rot-tol 1.0
 
 Needs numpy and b3dlib.py (same directory).
 """
 import argparse
+import math
 import os
 import re
 import sys
 
+import numpy as np
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from b3dlib import parse, slerp, quat_angle_deg  # noqa: E402
+from b3dlib import parse, world_at  # noqa: E402
 from b3d_decimate_keys import decimate_track  # noqa: E402
+from b3d_legacy_rig import rig_issues, engine_view  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MOD = os.path.normpath(os.path.join(
-    HERE, "..", "games", "Proprietary_game", "mods", "player", "player_anim"))
+    HERE, "..", "..", "games", "Proprietary_game", "mods", "player", "player_anim"))
 RANGES_LUA = os.path.join(MOD, "clip_ranges.lua")
 OUT_LUA = os.path.join(MOD, "anim_data.lua")
-MODEL = os.path.normpath(os.path.join(
-    HERE, "..", "games", "Proprietary_game", "mods", "player",
-    "player_model", "models", "character.b3d"))
+FOOT_NODES = ("Leg_Left_End", "Leg_Right_End")
+CONTACT_HEIGHT = 0.15
 
 
 def read_ranges():
     txt = open(RANGES_LUA, "r", encoding="utf-8").read()
     fps = int(re.search(r"fps\s*=\s*(\d+)", txt).group(1))
-    bones = re.findall(r'"([A-Za-z_]+)"', txt.split("bones", 1)[1])
+    model = re.search(r'model\s*=\s*"([^"]+)"', txt).group(1)
+    bones = re.findall(r'"([A-Za-z0-9_]+)"', txt.split("bones", 1)[1])
     clips = {}
     body = txt.split("clips", 1)[1]
     for name, a, b, tail in re.findall(
@@ -47,8 +51,9 @@ def read_ranges():
         clips[name] = {
             "range": (int(a), int(b)),
             "loop": "loop = true" in tail or "loop=true" in tail,
+            "gait": "gait = true" in tail or "gait=true" in tail,
         }
-    return fps, bones, clips
+    return fps, model, bones, clips
 
 
 def num(x):
@@ -84,6 +89,35 @@ def bake_track(keys, f0, f1, fps, pos_tol, rot_tol):
     return out
 
 
+def is_still(track):
+    if len(track) == 1:
+        return True
+    a, b = track[0], track[-1]
+    return (len(track) == 2
+            and max(abs(a[1][i] - b[1][i]) for i in range(3)) < 1e-4
+            and max(abs(a[2][i] - b[2][i]) for i in range(4)) < 1e-5)
+
+
+def gait_speed(nodes, by_name, f0, f1, fps):
+    lo = min(f0 + 1, f1)
+    index = {id(n): i for i, n in enumerate(nodes)}
+    tracks = []
+    for foot in FOOT_NODES:
+        i = index[id(by_name[foot])]
+        pts = [world_at(nodes, f)[i][:3, 3] for f in range(lo, f1 + 1)]
+        tracks.append((min(p[1] for p in pts), pts))
+    height = CONTACT_HEIGHT
+    while True:
+        speeds = []
+        for floor, pts in tracks:
+            for a, b in zip(pts, pts[1:]):
+                if max(a[1], b[1]) < floor + height:
+                    speeds.append(math.hypot(b[0] - a[0], b[2] - a[2]) * fps)
+        if len(speeds) >= 4 or height > 8:
+            return float(np.median(speeds)) if speeds else 0.0
+        height *= 2
+
+
 def fmt_keys(track):
     parts = []
     for t, p, r in track:
@@ -95,14 +129,22 @@ def fmt_keys(track):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--pos-tol", type=float, default=0.04)
-    ap.add_argument("--rot-tol", type=float, default=1.2, help="degrees")
+    ap.add_argument("--pos-tol", type=float, default=0.01)
+    ap.add_argument("--rot-tol", type=float, default=0.6, help="degrees")
+    ap.add_argument("--model", help="override the model path from clip_ranges.lua")
+    ap.add_argument("--out", default=OUT_LUA, help="output .lua path")
     args = ap.parse_args()
 
-    fps, bones, clips = read_ranges()
+    fps, model, bones, clips = read_ranges()
+    MODEL = args.model or os.path.normpath(os.path.join(MOD, model))
     _, nodes, _, _, _ = parse(MODEL)
+    gait_nodes = engine_view(nodes)
+    gait_by_name = {n.name: n for n in gait_nodes}
+    for issue in rig_issues(nodes):
+        print("warning: %s; attached items (wield, shields, hats, armour) will be "
+              "misplaced, run b3d_legacy_rig.py on the model first" % issue, file=sys.stderr)
     by_name = {n.name: n for n in nodes}
-    for b in bones:
+    for b in list(bones) + list(FOOT_NODES):
         if b not in by_name:
             sys.exit("bone %r not in %s" % (b, MODEL))
 
@@ -128,22 +170,26 @@ def main():
     for name in sorted(clips):
         f0, f1 = clips[name]["range"]
         dur = max(f1 - min(f0 + 1, f1), 1) / fps  # lead-in frame f0 is dropped
-        lines.append("\t\t%s = {loop=%s, dur=%s, bones={" % (
-            name, "true" if clips[name]["loop"] else "false", num(dur)))
-        for b in bones:
-            n = by_name[b]
-            if not n.keys:
-                continue
-            track = bake_track(n.keys, f0, f1, fps, args.pos_tol, args.rot_tol)
+        gs = ""
+        if clips[name]["gait"]:
+            gs = " gs=%s," % num(gait_speed(gait_nodes, gait_by_name, f0, f1, fps))
+        tracks = [(b, bake_track(by_name[b].keys, f0, f1, fps, args.pos_tol, args.rot_tol))
+                  for b in bones if by_name[b].keys]
+        if f1 - f0 > 2 and all(is_still(t) for _, t in tracks):
+            sys.exit("clip %r (frames %d..%d) has no motion in any bone: the model "
+                     "export lost its animation, nothing written" % (name, f0, f1))
+        lines.append("\t\t%s = {loop=%s, dur=%s,%s bones={" % (
+            name, "true" if clips[name]["loop"] else "false", num(dur), gs))
+        for b, track in tracks:
             total += len(track)
             lines.append("\t\t\t%s = %s," % (b, fmt_keys(track)))
         lines.append("\t\t}},")
     lines += ["\t},", "}", ""]
 
-    open(OUT_LUA, "w", encoding="utf-8", newline="\n").write("\n".join(lines))
-    size = os.path.getsize(OUT_LUA)
+    open(args.out, "w", encoding="utf-8", newline="\n").write("\n".join(lines))
+    size = os.path.getsize(args.out)
     print("wrote %s  (%d clips, %d keys total, %.1f KiB)" % (
-        os.path.relpath(OUT_LUA, os.path.join(HERE, "..")),
+        os.path.relpath(args.out, os.path.join(HERE, "..", "..")),
         len(clips), total, size / 1024))
 
 
