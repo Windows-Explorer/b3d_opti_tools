@@ -10,6 +10,8 @@ also need Pillow + tkinter).
 | `b3d_strip_weights.py` | remove zero-weight bone influences — **lossless** |
 | `b3d_decimate_keys.py`  | thin out redundant animation keyframes — **lossy but measured** |
 | `b3d_rotate_normals.py` | rotate per-vertex normals to fix "shading looks rotated" — **lossless for 90°-multiples** |
+| `b3d_fix_player_rig.py` | bake the root bone's scale into the skeleton and put the limb bones in the legacy frame, so a Cinema 4D / Blender player export works with attachments — **lossless, verified** |
+| `bake_player_anims.py` | bake the player model's clips into `player_anim/anim_data.lua` for the client-side animation system |
 | `b3d_shading_viewer.py` | pop up a window (or export a PNG) comparing a model's shading before/after a fix |
 | `b3d_rotate_normals_with_gui.py` | `b3d_rotate_normals.py` + the viewer above in one window — Axis/Deg fields and Report/Save buttons, rotate *and save* without a CLI round-trip |
 | `b3dlib.py`             | shared reader + forward-kinematics/skinning/render-mesh helper (imported by the others) |
@@ -193,6 +195,56 @@ orbit, wheel (over the image) to zoom, **T** to toggle texture (pass
 `--texture` at startup to have one to toggle), **R** to reset the view,
 **Esc** to quit — all guarded to ignore T/R while you're typing in the Deg
 field.
+
+---
+
+## b3d_fix_player_rig.py
+
+A player model exported from Cinema 4D / Blender wraps the skeleton in a root
+bone that carries a uniform scale (0.1) and the turn-around rotation. The mesh
+looks right because skinning cancels the scale, but everything *attached* to a
+bone (hats, backpack, cape, the wielded item) is parented to the bone's scene
+node and inherits that scale, and so does every bone offset a mod writes. On
+top of that the exported leg and arm bones sit in a different frame than the
+game's `character.b3d`, where they are turned 180° about their own X axis, so
+`player_wield`'s offsets for `Arm_Right` / `Arm_Left` land mirrored.
+
+```
+python b3d_fix_player_rig.py advanced_player.b3d --dry-run
+python b3d_fix_player_rig.py advanced_player.b3d --in-place
+python b3d_fix_player_rig.py advanced_player.b3d out.b3d
+```
+
+It bakes the root scale into the positions of every bone below it (rest pose
+and keys), sets the root scale to 1, turns `Leg_Left`, `Leg_Right`, `Arm_Left`
+and `Arm_Right` 180° about their local X and gives their direct children the
+inverse, so every bone keeps its world transform. Only numbers inside NODE
+headers and KEYS records change; mesh, weights and hierarchy are
+byte-identical. Before writing it runs forward kinematics and skinning on both
+files over every frame and refuses to write if a vertex moves by more than
+0.001 (advanced_player.b3d: 8e-7). A file without any bone scale is left alone,
+so running it twice is harmless.
+
+Run it after every export and before `bake_player_anims.py`.
+
+---
+
+## bake_player_anims.py
+
+Bakes the clips listed in `games/Proprietary_game/mods/player/player_anim/clip_ranges.lua`
+from the model named there into `anim_data.lua`, which the server ships to
+clients for the Lua animation system. Rotations are kept in each bone's own
+local space; a clip marked `gait = true` also gets `gs`, the ground speed its
+feet were animated for, so the client can pick a playback rate that keeps the
+feet from skating. The first frame of every range is a lead-in the baker drops.
+
+```
+python bake_player_anims.py
+python bake_player_anims.py --pos-tol 0.005 --rot-tol 0.3
+```
+
+Defaults are `--pos-tol 0.01` (model units) and `--rot-tol 0.6` (degrees).
+Needs numpy and `b3dlib.py`.
 
 ---
 
