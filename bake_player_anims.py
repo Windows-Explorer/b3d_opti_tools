@@ -26,9 +26,9 @@ import sys
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from b3dlib import parse, world_at  # noqa: E402
+from b3dlib import parse, quat_to_R, world_at  # noqa: E402
 from b3d_decimate_keys import decimate_track  # noqa: E402
-from b3d_legacy_rig import rig_issues, engine_view  # noqa: E402
+from b3d_legacy_rig import engine_view, qconj, qmul, rig_issues  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MOD = os.path.normpath(os.path.join(
@@ -37,6 +37,9 @@ RANGES_LUA = os.path.join(MOD, "clip_ranges.lua")
 OUT_LUA = os.path.join(MOD, "anim_data.lua")
 FOOT_NODES = ("Leg_Left_End", "Leg_Right_End")
 CONTACT_HEIGHT = 0.15
+LEG_BONES = ("Leg_Left", "Leg_Right")
+MIRROR_BONES = {"Leg_Left": "Leg_Right", "Leg_Right": "Leg_Left",
+                "Arm_Left": "Arm_Right", "Arm_Right": "Arm_Left"}
 
 
 def read_ranges():
@@ -48,10 +51,12 @@ def read_ranges():
     body = txt.split("clips", 1)[1]
     for name, a, b, tail in re.findall(
             r"(\w+)\s*=\s*{\s*(-?\d+),\s*(-?\d+)([^}]*)}", body):
+        lead = re.search(r'\blead\s*=\s*"(left|right)"', tail)
         clips[name] = {
             "range": (int(a), int(b)),
             "loop": "loop = true" in tail or "loop=true" in tail,
             "gait": "gait = true" in tail or "gait=true" in tail,
+            "lead": lead.group(1) if lead else None,
         }
     return fps, model, bones, clips
 
@@ -127,6 +132,42 @@ def fmt_keys(track):
     return "{" + ",".join(parts) + "}"
 
 
+def mirror_tracks(tracks):
+    return [
+        (MIRROR_BONES.get(bone, bone),
+         [(t, (-p[0], p[1], p[2]), (r[0], -r[1], -r[2], r[3])) for t, p, r in track])
+        for bone, track in tracks
+    ]
+
+
+def lateral_jump_tracks(tracks, by_name, f0, f1, fps, pos_tol, rot_tol):
+    left, right = [[key for key in (by_name[bone].keys or ()) if f0 < key[0] <= f1]
+                   for bone in LEG_BONES]
+    if [key[0] for key in left] != [key[0] for key in right] or not left:
+        sys.exit("lateral jump frames %d..%d need matching leg keys" % (f0, f1))
+    alternate = ([], [])
+    end_z = [quat_to_R(qconj(keys[-1][3]))[2, 1] for keys in (left, right)]
+    for pair in zip(left, right):
+        rotations = [qconj(key[3]) for key in pair]
+        directions = [quat_to_R(q)[:, 1] for q in rotations]
+        radii = [math.hypot(v[0], v[2]) for v in directions]
+        side_limits = [radii[1 - i] / max(abs(v[0]), 1e-6) for i, v in enumerate(directions)]
+        side_scale = min(1.0, *side_limits)
+        for i, (frame, pos, scale, _) in enumerate(pair):
+            other = directions[1 - i]
+            x = directions[i][0] * side_scale
+            z = math.sqrt(max(0, radii[1 - i] ** 2 - x ** 2))
+            z = math.copysign(z, other[2] if abs(other[2]) > 1e-4 else end_z[1 - i])
+            target = np.array([x, other[1], z])
+            source = directions[i]
+            turn = np.array([1 + np.dot(source, target), *np.cross(source, target)])
+            rotation = qmul(turn / np.linalg.norm(turn), rotations[i])
+            alternate[i].append((frame, pos, scale, qconj(rotation)))
+    new_tracks = {b: bake_track(keys, f0, f1, fps, pos_tol, rot_tol)
+                  for b, keys in zip(LEG_BONES, alternate)}
+    return [(bone, new_tracks.get(bone, track)) for bone, track in tracks]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--pos-tol", type=float, default=0.01)
@@ -178,19 +219,30 @@ def main():
         if f1 - f0 > 2 and all(is_still(t) for _, t in tracks):
             sys.exit("clip %r (frames %d..%d) has no motion in any bone: the model "
                      "export lost its animation, nothing written" % (name, f0, f1))
-        lines.append("\t\t%s = {loop=%s, dur=%s,%s bones={" % (
-            name, "true" if clips[name]["loop"] else "false", num(dur), gs))
-        for b, track in tracks:
-            total += len(track)
-            lines.append("\t\t\t%s = %s," % (b, fmt_keys(track)))
-        lines.append("\t\t}},")
+        lead = clips[name]["lead"]
+        variants = [(name, tracks, lead)]
+        if lead:
+            if name.endswith(("_left", "_right")):
+                alt_tracks = lateral_jump_tracks(
+                    tracks, by_name, f0, f1, fps, args.pos_tol, args.rot_tol)
+            else:
+                alt_tracks = mirror_tracks(tracks)
+            variants.append((name + "_alt", alt_tracks, "right" if lead == "left" else "left"))
+        for clip, clip_tracks, clip_lead in variants:
+            ld = ' lead="%s",' % clip_lead if clip_lead else ""
+            lines.append("\t\t%s = {loop=%s, dur=%s,%s%s bones={" % (
+                clip, "true" if clips[name]["loop"] else "false", num(dur), gs, ld))
+            for b, track in clip_tracks:
+                total += len(track)
+                lines.append("\t\t\t%s = %s," % (b, fmt_keys(track)))
+            lines.append("\t\t}},")
     lines += ["\t},", "}", ""]
 
     open(args.out, "w", encoding="utf-8", newline="\n").write("\n".join(lines))
     size = os.path.getsize(args.out)
     print("wrote %s  (%d clips, %d keys total, %.1f KiB)" % (
         os.path.relpath(args.out, os.path.join(HERE, "..", "..")),
-        len(clips), total, size / 1024))
+        len(clips) + sum(c["lead"] is not None for c in clips.values()), total, size / 1024))
 
 
 if __name__ == "__main__":
